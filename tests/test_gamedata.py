@@ -128,3 +128,19 @@ def test_a_raid_button_by_the_game_data(monkeypatch):
             220214: [{"Effect": "136"}]}
     monkeypatch.setattr(gamedata, "_filtered_rows", lambda _t, _c, sid, locale="": rows.get(sid, []))
     assert gamedata.raid_kind(98008) and gamedata.raid_kind(220207) and not gamedata.raid_kind(29166)
+
+
+def test_a_table_wago_tools_cannot_serve_keeps_the_last_copy(monkeypatch, tmp_path):
+    import os
+    import urllib.error
+
+    monkeypatch.setenv("PAF_HOME", str(tmp_path))
+    path = gamedata._table_path("SpellName")
+    path.parent.mkdir(parents=True)
+    path.write_text("ID,Name_lang\n1,Shiv\n", encoding="utf-8")
+    os.utime(path, (0, 0))  # older than a week
+
+    def refuse(*a, **k):
+        raise urllib.error.HTTPError("u", 400, "Bad Request", {}, None)
+    monkeypatch.setattr(gamedata.urllib.request, "urlopen", refuse)
+    assert gamedata.table_rows("SpellName") == [{"ID": "1", "Name_lang": "Shiv"}]

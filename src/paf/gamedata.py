@@ -25,10 +25,15 @@ def table_rows(table: str, max_age: float = MAX_AGE, locale: str = "") -> list[d
     if not p.is_file() or time.time() - p.stat().st_mtime > max_age:
         url = WAGO_CSV.format(table=table) + (f"?locale={locale}" if locale else "")
         req = urllib.request.Request(url, headers={"User-Agent": "prep-a-fight"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = resp.read()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(data)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = resp.read()
+        except OSError:  # wago.tools down or without the table on a new game build (SpellName on 12.1.7, 2026-12-06,
+            if not p.is_file():  # every tool that names a spell broke): last week's copy, refreshed next time
+                raise
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
     text = p.read_text(encoding="utf-8-sig", errors="replace")
     return list(csv.DictReader(io.StringIO(text)))
 

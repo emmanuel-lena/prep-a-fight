@@ -5,6 +5,8 @@ the weekly release (Tuesday) publishes that section as its patch notes (`python 
 
 ## Unreleased
 
+- The tools that name spells (talents, rotation, the sheet's builds) no longer stop with "HTTP Error 400" when the game data site cannot serve a table after a game patch: the last copy is kept until it can.
+
 ## 0.8.31 (2026-11-16)
 
 - "Are you assigned to something?" lists only what you choose to do: the soaks (found by the mark the game
