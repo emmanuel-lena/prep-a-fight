@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import time
+import urllib.error
 import urllib.request
 from functools import cache
 from pathlib import Path
@@ -12,7 +14,39 @@ from pathlib import Path
 from paf.config import data_dir
 
 WAGO_CSV = "https://wago.tools/db2/{table}/csv"
+WAGO_BUILDS = "https://wago.tools/api/builds"
+OLDER_BUILDS = 8  # game builds tried when the latest lacks a table
 MAX_AGE = 7 * 86400
+
+
+def _get(url: str, timeout: int) -> bytes:
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "prep-a-fight"}),
+                                timeout=timeout) as resp:
+        return resp.read()
+
+
+@cache
+def _older_builds() -> list[str]:
+    try:
+        return [b["version"] for b in json.loads(_get(WAGO_BUILDS, 30)).get("wow", [])][1:OLDER_BUILDS + 1]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _download(url: str, timeout: int) -> bytes:
+    """A table of the latest game build, else of the newest one that has it: wago.tools answers 400 for weeks when an
+    export failed (SpellName on 12.1.7.71586, December 2026), and a new install has no copy to fall back on."""
+    try:
+        return _get(url, timeout)
+    except urllib.error.HTTPError as ex:
+        if ex.code not in (400, 404):
+            raise
+        for build in _older_builds():
+            try:
+                return _get(f"{url}{'&' if '?' in url else '?'}build={build}", timeout)
+            except urllib.error.HTTPError:
+                continue
+        raise
 
 
 def _table_path(table: str, locale: str = "") -> Path:
@@ -24,10 +58,8 @@ def table_rows(table: str, max_age: float = MAX_AGE, locale: str = "") -> list[d
     p = _table_path(table, locale)
     if not p.is_file() or time.time() - p.stat().st_mtime > max_age:
         url = WAGO_CSV.format(table=table) + (f"?locale={locale}" if locale else "")
-        req = urllib.request.Request(url, headers={"User-Agent": "prep-a-fight"})
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                data = resp.read()
+            data = _download(url, 120)
         except OSError:  # wago.tools down or without the table on a new game build (SpellName on 12.1.7, 2026-12-06,
             if not p.is_file():  # every tool that names a spell broke): last week's copy, refreshed next time
                 raise
@@ -227,9 +259,7 @@ def _filtered_rows(table: str, column: str, value: int, locale: str = "") -> lis
     p = data_dir() / "gamedata" / "filtered" / f"{table}-{column}-{value}{suffix}.csv"
     if not p.is_file():
         url = WAGO_CSV.format(table=table) + f"?filter[{column}]={value}" + (f"&locale={locale}" if locale else "")
-        req = urllib.request.Request(url, headers={"User-Agent": "prep-a-fight"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = resp.read()
+        data = _download(url, 60)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(data)
     text = p.read_text(encoding="utf-8-sig", errors="replace")

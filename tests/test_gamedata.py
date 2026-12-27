@@ -144,3 +144,27 @@ def test_a_table_wago_tools_cannot_serve_keeps_the_last_copy(monkeypatch, tmp_pa
         raise urllib.error.HTTPError("u", 400, "Bad Request", {}, None)
     monkeypatch.setattr(gamedata.urllib.request, "urlopen", refuse)
     assert gamedata.table_rows("SpellName") == [{"ID": "1", "Name_lang": "Shiv"}]
+
+
+def test_a_table_missing_from_the_latest_build_comes_from_the_one_before(monkeypatch, tmp_path):
+    import io
+    import urllib.error
+
+    from paf import gamedata
+    asked = []
+
+    def answer(req, timeout):
+        asked.append(req.full_url)
+        if req.full_url == gamedata.WAGO_BUILDS:
+            return io.BytesIO(b'{"wow": [{"version": "3"}, {"version": "2"}, {"version": "1"}]}')
+        if req.full_url.endswith("build=1"):
+            return io.BytesIO(b"ID,Name_lang\n1,Shiv\n")
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", None, None)
+    monkeypatch.setattr(gamedata, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(gamedata.urllib.request, "urlopen", answer)
+    gamedata._older_builds.cache_clear()
+    try:
+        assert gamedata.table_rows("SpellName", locale="frFR") == [{"ID": "1", "Name_lang": "Shiv"}]
+        assert asked[-1].endswith("/csv?locale=frFR&build=1") and len(asked) == 4
+    finally:
+        gamedata._older_builds.cache_clear()
