@@ -21,7 +21,8 @@ from paf import tracker, wipe
 
 FIGHTS = """query($c:String!){ reportData { report(code:$c) {
   masterData { actors(type:"Player") { id name icon } }
-  fights(killType: Encounters) { id encounterID difficulty kill startTime endTime bossPercentage friendlyPlayers }
+  fights(killType: Encounters) { id encounterID difficulty kill startTime endTime bossPercentage friendlyPlayers
+    inProgress }
   } } }"""
 SOURCE_TABLE = """query($c:String!,$f:[Int]!,$s:Int!,$d:TableDataType!){ reportData { report(code:$c) {
   table(fightIDs:$f, dataType:$d, sourceID:$s) } } }"""
@@ -71,9 +72,11 @@ class Side:
         return f"kill of {m}" if self.kill else f"wipe at {self.left:.0%} after {m}"
 
 
-def pulls(client, code: str, encounter_id: int, difficulty: int) -> tuple[list[dict], dict[str, dict]]:
-    rep = client.query(FIGHTS, {"c": code}, cache_ttl=3600)["reportData"]["report"]
+def pulls(client, code: str, encounter_id: int, difficulty: int,
+          ttl: float = 3600) -> tuple[list[dict], dict[str, dict]]:
+    rep = client.query(FIGHTS, {"c": code}, cache_ttl=ttl)["reportData"]["report"]
     fights = [f for f in rep["fights"] or [] if f["encounterID"] == encounter_id and f["difficulty"] == difficulty
+              and not f.get("inProgress")
               and f["endTime"] - f["startTime"] >= tracker.MIN_PULL * 1000]
     # two players of the same name in a log (another realm): the one in the pulls of this boss
     present = Counter(p for f in fights for p in f.get("friendlyPlayers") or [])

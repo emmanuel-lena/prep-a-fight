@@ -86,7 +86,7 @@ def test_a_cooldown_held_like_the_tops_is_no_point_and_a_late_one_is():
     points, alike = topplay.placement([same], refs, {3: (90.0, 1)}, {"Burst"})
     assert points == [] and alike == ["Burst"]
     points, alike = topplay.placement([same, late], refs, {3: (90.0, 1)}, {"Burst"})
-    assert len(points) == 1 and points[0].text == "Burst: +25 s into Two." and points[0].tops == "+9 s"
+    assert len(points) == 1 and points[0].text == "Burst: 25 s into Two." and points[0].tops == "9 s"
     assert (points[0].pulls, points[0].of, points[0].pull) == (1, 2, 2) and alike == []
 
 
@@ -136,5 +136,97 @@ def test_the_sim_plays_your_habit_with_what_you_press_instead():
     late = Point("place", "Finish", "", "", 1, test={"kind": "place", "spells": ["Finish"], "phase": 2, "yours": 20.0,
                                                      "tops": 8.0})
     a, b = rotation.place_plans(apl, late, 200.0, {"Finish": 120.0})
-    assert a.rewrite["finish"]("buff.x.up") == "(buff.x.up)&(time<80|time>=208)"
-    assert b.rewrite["finish"](None) == "(time<80|time>=220)"
+    assert a.rewrite["finish"]("buff.x.up") == "((buff.x.up)&(time<80|time>=208))|(time>=208&time<214)"
+    assert b.rewrite["finish"](None) == "((time<80|time>=220))|(time>=220&time<226)"
+
+
+def test_a_placement_simc_does_not_play_is_not_a_sim_result(monkeypatch, tmp_path):
+    from paf import simc
+
+    def run(text, run_dir, **kw):
+        run_dir.mkdir()
+        (run_dir / "simc.log").write_text("0.000 Player 'x' performs Action 'finish' (1)\n209.100 Player 'x' performs "
+                                          "Action 'burst' (2)\n")
+    monkeypatch.setattr(simc, "run", run)
+    assert rotation._plays_at("", ["Burst"], 208.0, tmp_path / "a")
+    assert not rotation._plays_at("", ["Burst"], 220.0, tmp_path / "b")
+    assert not rotation._plays_at("", ["Burst", "Finish"], 208.0, tmp_path / "c")
+    assert not (tmp_path / "a" / "simc.log").exists()
+
+
+def test_a_buff_your_raid_gives_is_not_yours_to_keep_up():
+    up = {1: ("Burst", 0.6), 2: ("Ebon Might", 0.9), 3: ("Mood", 0.8)}
+    refs = [play([(5.0, "Burst")], buffs=up) for _ in range(6)]
+    assert set(topplay.buffs(refs)) == {1}
+
+
+def test_your_dots_next_to_theirs_leave_a_cooldown_s_mark_out():
+    refs = [play([], dots={"Bleed": 0.95, "Mark": 0.1}) for _ in range(6)]
+    assert topplay.dots([play([], dots={"Bleed": 0.8, "Mark": 0.1})], refs) == [
+        {"name": "Bleed", "tops": 0.95, "player": 0.8}]
+
+
+def test_a_spell_pressed_as_the_best_press_it_is_no_fault_whatever_the_sim_counts():
+    rows = [rotation.ContextRow("Slice", 0.0, 0.29), rotation.ContextRow("Strike", 0.5, 0.4),
+            rotation.ContextRow("X", 0.2, 0.2)]
+    ctx = rotation.Context("st", "Single target", 100, rows)
+    r = rotation.Review("p", "s", "pull 1", 100, contexts=rotation.with_tops([ctx], {"st": {"strike": 0.48, "x": 0.4}}))
+    assert [x.name for x in ctx.rows] == ["X", "Strike"]  # Slice: neither you nor they press it
+    assert rotation.highlights(r) == []
+
+
+def test_from_one_night_to_the_next(monkeypatch, tmp_path):
+    monkeypatch.setattr(topplay, "data_dir", lambda: tmp_path)
+    refs, me = [pull(5) for _ in range(6)], ("Me", "Rogue", "Any", 1, 5)
+    topplay.keep_night(*me, "old", 1_000_000, [pull(7)])
+    topplay.keep_night(*me, "tonight", 2_000_000, [pull(5)])
+    at, before = topplay.last_night(*me, before=2_000_000)
+    assert at == 1_000_000 and topplay.last_night(*me, before=1_000_000) is None
+    points = topplay.spending(before, refs, ROTATION)
+    row = topplay.progress(points, before, [pull(5)])[0]
+    assert row["what"] == "Finish at 5 combo points" and row["before"] < 0.1 and row["now"] == 1.0
+
+
+def test_what_the_sim_confirms_comes_first_and_what_it_finds_useless_last():
+    def p(name, gap, gain=None):
+        return Point("press", name, "", "", gap, gain=gain, noise=0.3)
+    rows = topplay.in_order([p("no", 0.9, 0.1), p("untested", 0.5), p("small", 0.2, 1.0), p("big", 0.1, 4.0)])
+    assert [x.name for x in rows] == ["big", "small", "untested", "no"]
+
+
+def test_a_tank_answers_the_big_hits_like_the_best_tanks():
+    refs = [play([], hits=[("Slam", 10, 8)]) for _ in range(6)]
+    assert topplay.tanking([play([], hits=[("Slam", 10, 8)])], refs) == []
+    bare = topplay.tanking([play([], hits=[("Slam", 10, 2)], pull=4)], refs)
+    assert bare[0].text == "20% of the big hits find a defensive up; most often bare: Slam." and bare[0].tops == "80%"
+
+
+def test_a_healer_is_read_on_their_cooldowns_and_mana_never_on_healing():
+    good = [(9.0, "Burst"), (50.0, "Burst"), (99.0, "Burst")]
+    long = ((1, "One", 0.0, 200.0, 180.0),)
+    mana = [(180.0, 0.1)]
+    refs = [play(good, long, big=[10.0, 52.0, 100.0], mana=mana) for _ in range(6)]
+    late = [(30.0, "Burst"), (75.0, "Burst"), (130.0, "Burst"), (140.0, "Burst"), (150.0, "Burst")]
+    found = topplay.healing([play(late, long, big=[10.0, 52.0, 100.0], mana=[(180.0, 0.6)])], refs, {"Burst"})
+    assert [p.kind for p in found] == ["heal", "mana"] and found[0].text.startswith("0% of your cooldowns")
+    assert topplay.healing([refs[0]], refs, {"Burst"}) == []
+
+
+def test_a_small_set_of_references_is_completed_when_more_are_asked(monkeypatch, tmp_path):
+    from paf import gamedata
+    from paf.corpus import collect
+
+    kills = [SimpleNamespace(row={"amount": 400 - i, "name": f"p{i}", "talents": []}, pos=i, report="r", fight_id=i)
+             for i in range(20)]
+    reads = []
+    monkeypatch.setattr(topplay, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(collect, "enumerate_kills", lambda *a, **k: kills)
+    monkeypatch.setattr(gamedata, "talent_entry_names", dict)
+    monkeypatch.setattr(topplay, "read", lambda *a, name, **k: reads.append(name) or play([(5.0, "Burst")]))
+    enc = SimpleNamespace(id=1)
+
+    def asked(most):
+        return len(topplay.references(None, enc, 5, "Rogue", "Any", most=most, log=lambda _: None).plays)
+    assert asked(8) == 8 and asked(8) == 8 and len(reads) == 8  # kept for a week
+    assert asked(15) == 15 and asked(8) == 15 and len(reads) == 23
+    assert "p0" not in next((tmp_path / "plays").glob("*.json")).read_text(encoding="utf-8")  # no name kept

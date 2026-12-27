@@ -197,3 +197,19 @@ table.night th.n{text-align:right}
 .glist.alts small{color:var(--muted)}
 .glist.ench li{grid-template-columns:minmax(0,1fr) 90px} .glist.ench s{color:var(--muted)}
 .whos .at-once{flex-basis:100%;color:var(--muted);font-size:12px;margin:-2px 0 2px 4px}
+/* what to change, from the best players of the spec (paf.topplay): the gain, the sentence, where to see it */
+.pts{list-style:none;margin:0 0 14px;padding:0;display:grid;gap:8px}
+.ws-fine+.pts,.ws-fine+.jobs{margin-top:10px}
+.pts li{display:grid;grid-template-columns:96px 40px minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 16px;
+  border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.pts.live li{grid-template-columns:40px minmax(0,1fr) auto}
+.pt-g{font:700 20px/1.1 var(--font-data);display:grid;gap:3px} .pt-g.pos{color:var(--pos)}
+.pt-g small{font:500 12.5px var(--font-body);color:var(--muted)}
+.pt-g.none{font:600 14px var(--font-body);color:var(--muted)}
+.pt-t{display:grid;gap:4px;min-width:0;color:var(--muted);font-size:14.5px} .pt-t>b{font-size:16px;color:var(--fg)}
+.pt-t span b{color:var(--fg)} .pts li>small{color:var(--muted);font-size:13.5px;white-space:nowrap}
+.pt-p{list-style:none;margin:0 0 14px;padding:0;display:flex;flex-wrap:wrap;gap:8px}
+.pt-p li{display:grid;gap:2px;padding:10px 14px;border:1px solid var(--line);border-radius:12px;font-size:14.5px}
+.pt-p li>span{font:500 16px var(--font-data)} .pt-p small{color:var(--muted);font-size:13px}
+.pt-ok{margin:0 0 12px;font-size:15px}
+@media (max-width:760px){.pts li,.pts.live li{grid-template-columns:minmax(0,1fr)}}

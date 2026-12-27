@@ -160,3 +160,22 @@ def test_an_item_a_set_within_the_noise_does_without_is_optional():
     near = {"gain": 2.16, "changes": [{"slot": "chest", "items": [it("Poncho")]}]}
     page = wv.topgear({"error": 0.15, "rows": [best, near]})
     assert page.count("optional: within the noise without it") == 1 and page.index("Cuffs") < page.index("optional")
+
+
+def test_rotation_says_the_best_players_points_with_what_the_sim_gives():
+    def point(**kw):
+        return dict({"kind": "press", "name": "A", "text": "A: you press it never.", "tops": "2.0 a minute", "pulls": 3,
+                     "of": 4, "pull": 7, "link": "https://log", "gain": None, "noise": None, "firm": False}, **kw)
+    d = {"kind": "rotation", "player": "P", "spec": "", "boss": "B", "pull": "pull 1", "duration": 200,
+         "highlights": ["Old: said by the default list."], "tops": {
+             "who": "15 players, ranks 1-15", "pulls": 4, "alike": ["Burst"], "price": "prepare", "points": [
+                 point(gain=2.34, noise=0.2, firm=True), point(gain=0.1, noise=0.3), point()],
+             "progress": [{"what": "A", "kind": "press", "before": 0.5, "now": 1.5, "tops": "2.0 a minute"}]}}
+    page = wv.render(d)
+    assert "+2.3%" in page and "no gain" in page and "not simmed" in page and "Old:" not in page
+    assert "3/4 pulls" in page and "pull 7" in page and "Prepare this boss" in page
+    assert "0.5/min &rarr; <b>1.5/min" in page
+    live = wv.render(dict(d, live=True))
+    assert "Next pull" in live and "not simmed" not in live
+    d["tops"] = {"why": "Too few top players."}
+    assert "Too few top players." in wv.render(d) and "Old:" in wv.render(d)

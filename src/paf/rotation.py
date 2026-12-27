@@ -106,6 +106,7 @@ class ContextRow:
     player: float  # share of the player's casts in that context
     sim: float  # SimulationCraft's, same character, same number of targets
     per_min: float = 0.0  # the player's casts per minute there
+    tops: float | None = None  # the best players', None without references (paf.topplay)
 
 
 @dataclass
@@ -146,10 +147,14 @@ def _events(client, code: str, fight: dict, kind: str, ttl: float | None = 86400
     return out
 
 
-def fetch(client, code: str, fight: dict, actor_id: int, actor_name: str) -> Log:
+def fetch(client, code: str, fight: dict, actor_id: int, actor_name: str, until: float | None = None) -> Log:
+    """until: seconds into the pull, their death: what follows says nothing of how they play."""
     t0 = fight["startTime"]
+    last = min(until or float("inf"), (fight["endTime"] - t0) / 1000)
     casts, begins = [], []
     for e in _events(client, code, fight, "Casts", s=actor_id):
+        if (e["timestamp"] - t0) / 1000 > last or e.get("fake"):  # fake: Warcraft Logs' copy of a press (Mutilate)
+            continue
         if e.get("type") == "begincast" and e.get("sourceID") == actor_id:
             begins.append(((e["timestamp"] - t0) / 1000, e["abilityGameID"]))
         if e.get("type") != "cast" or e.get("sourceID") != actor_id:
@@ -163,10 +168,10 @@ def fetch(client, code: str, fight: dict, actor_id: int, actor_name: str) -> Log
                 e.get("targetID", 0) * 1000 + (e.get("targetInstance") or 0))
                for e in _events(client, code, fight, "Debuffs", h="Enemies",
                                 x="source.name = '" + actor_name.replace("'", "\\'") + "'")
-               if e.get("sourceID") == actor_id]
+               if e.get("sourceID") == actor_id and (e["timestamp"] - t0) / 1000 <= last]
     names = {a["gameID"]: a["name"] for a in client.query(ABILITIES, {"c": code}, cache_ttl=86400)[
         "reportData"]["report"]["masterData"]["abilities"] or []}
-    return Log((fight["endTime"] - t0) / 1000, casts, debuffs, names, begins)
+    return Log(last, casts, debuffs, names, begins)
 
 
 def _norm(name: str) -> str:
@@ -393,6 +398,17 @@ def contexts(log: Log, windows: list[int], sims: dict[str, dict[str, tuple[str, 
     return out
 
 
+def with_tops(found: list[Context], shares: dict[str, dict[str, float]]) -> list[Context]:
+    """The contexts with the best players' share of each spell (context -> normalized spell -> share), the widest gap
+    to them first; what neither you nor they press goes."""
+    for c in found:
+        if theirs := shares.get(c.key):
+            for x in c.rows:
+                x.tops = theirs.get(_norm(x.name), 0.0)
+            c.rows = sorted((x for x in c.rows if max(x.player, x.tops) >= 0.02), key=lambda x: -abs(x.player - x.tops))
+    return found
+
+
 BUFF_GAP = 0.10  # uptime points
 BUFF_PRESENT = 0.5  # a buff the top players have in at least this share of the kills (else a talent of some)
 
@@ -459,7 +475,9 @@ def highlights(r: Review, limit: int = 5) -> list[tuple[float, str]]:
     for c in r.contexts:
         weight = c.seconds / (r.duration or 1)
         for x in c.rows:
-            if abs(x.player - x.sim) >= GAP:
+            if x.tops is not None and abs(x.player - x.tops) < GAP:
+                continue  # pressed as the best players press it: SimC counts some spells its own way (Slice and Dice
+            if abs(x.player - x.sim) >= GAP:  # refreshed by Envenom read as 29% of the casts)
                 more = "more" if x.player > x.sim else "less"
                 out.append((abs(x.player - x.sim) * weight * 2,
                             f"{c.label}: you cast {x.name} {more} often than the default rotation ({x.player:.0%} of "
@@ -595,7 +613,8 @@ def habit_plans(apl, point) -> tuple[Plan, Plan] | None:
 
 def place_plans(apl, point, start: float, cooldowns: dict[str, float]) -> tuple[Plan, Plan] | None:
     """The cooldowns of a point pressed as late into the phase (which starts at `start`) as the top players do, and as
-    late as you do: kept from one cooldown before the phase so that they are ready, free the rest of the fight."""
+    late as you do: kept from one cooldown before the phase so that they are ready, pressed then whatever the default
+    list waits for, free the rest of the fight."""
     from paf.cdplan import Plan, action_name, snake
 
     present = {action_name(a) for acts in apl.values() for a in acts}
@@ -604,9 +623,31 @@ def place_plans(apl, point, start: float, cooldowns: dict[str, float]) -> tuple[
         return None
 
     def held(delay: float) -> dict:
-        return {k: (lambda old, cd=cd: (f"({old})&" if old else "")
-                    + f"(time<{max(0.0, start - cd):.0f}|time>={start + delay:.0f})") for k, cd in keys.items()}
+        at = start + delay
+        return {k: (lambda old, cd=cd: (f"(({old})&(" if old else "((")
+                    + f"time<{max(0.0, start - cd):.0f}|time>={at:.0f}))|(time>={at:.0f}&time<{at + PRESSED:.0f})")
+                for k, cd in keys.items()}
     return Plan("tops", "", held(point.test["tops"])), Plan("you", "", held(point.test["yours"]))
+
+
+PRESSED = 6.0  # seconds: pressed this close to the moment asked, a placement was played
+
+
+def _plays_at(text: str, spells: list[str], at: float, run_dir) -> bool:
+    """Whether SimC presses these cooldowns at that moment, read in the log of one fight: its lists keep some for
+    another condition (Vanish at the pull), both ways then play the same and their gap is only noise."""
+    from paf import simc
+    from paf.cdplan import snake
+
+    simc.run(text, run_dir, target_error=0, iterations=1, threads=1, cache=False, extra=["log=1", "deterministic=1"])
+    log = run_dir / "simc.log"
+    times: dict[str, list[float]] = defaultdict(list)
+    with log.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if m := re.match(r"([\d.]+) .*performs Action '(\w+)'", line):
+                times[m[2]].append(float(m[1]))
+    log.unlink()  # several MB
+    return all(any(at - 1 <= t <= at + PRESSED for t in times[snake(s)]) for s in spells)
 
 
 BROKEN = 25.0  # % of DPS: no habit is worth this much, the list stopped playing
@@ -629,14 +670,13 @@ def _played(apl, plan: Plan, filler: str) -> list[str]:
 
 
 def habit_values(profile: str, points: list, run_dir, fight=None, starts: dict[int, float] | None = None,
-                 cooldowns: dict[str, float] | None = None, limit: int = 4, **run) -> None:
+                 cooldowns: dict[str, float] | None = None, limit: int = 6, **run) -> None:
     """Fills each point's gain: % DPS of the top players' way over yours, your character, SimC playing the default
     list with that one change. One target, or two; a cooldown's placement on `fight` (its phases start at `starts`)."""
     from paf import simc
-    from paf.cdplan import apl_lines, dump_apl, parse_apl
+    from paf.cdplan import dump_apl, parse_apl
 
     apl = parse_apl(dump_apl(profile, run_dir / "habits"))
-    base = "\n".join([profile.rstrip(), *apl_lines(apl)])
     tried: dict[str, list[tuple[int, object, tuple]]] = defaultdict(list)
     for i, p in enumerate(points):
         kind = p.test.get("kind")
@@ -649,17 +689,34 @@ def habit_values(profile: str, points: list, run_dir, fight=None, starts: dict[i
         if plans and sum(map(len, tried.values())) < limit:
             tried[where].append((i, p, plans))
     for where, rows in tried.items():
-        lines = fight.to_simc() if where == "fight" else ["fight_style=Patchwerk", f"desired_targets={where}",
-                                                          "max_time=300"]
-        sets = {f"{plan.name}_{i}": _played(apl, plan, p.test.get("filler", "")) for i, p, plans in rows
-                for plan in plans}
-        res = simc.run(simc.build_input(base, lines, sets), run_dir / f"habits_{where}",
-                       **{"target_error": 0.2, **run})
-        dps = {ps.name: ps.dps for ps in res.profilesets}
-        for i, p, _ in rows:
-            a, b = dps.get(f"tops_{i}"), dps.get(f"you_{i}")
-            if a and b and b.mean and abs(gain := (a.mean / b.mean - 1) * 100) <= BROKEN:
-                p.gain, p.noise = gain, (a.error ** 2 + b.error ** 2) ** 0.5 / b.mean * 100
+        try:
+            _price(profile, apl, where, rows, run_dir, fight, starts or {}, run)
+        except simc.SimcError as ex:  # these points stay unpriced, not the others
+            print(f"  not simmed on {'the fight' if where == 'fight' else where + ' target(s)'}: {str(ex)[-160:]}")
+
+
+def _price(profile: str, apl, where: str, rows: list[tuple], run_dir, fight, starts: dict[int, float],
+           run: dict) -> None:
+    from paf import simc
+    from paf.cdplan import apl_lines
+
+    lines = fight.to_simc() if where == "fight" else ["fight_style=Patchwerk", f"desired_targets={where}",
+                                                      "max_time=300"]
+    if where == "fight":
+        rows = [(i, p, plans) for i, p, plans in rows if all(
+            _plays_at(simc.build_input("\n".join([profile.rstrip(), *_played(apl, plan, "")]), lines),
+                      p.test["spells"], starts[p.test["phase"]] + p.test[key], run_dir / f"moment_{key}_{i}")
+            for plan, key in zip(plans, ("tops", "yours"), strict=True))]
+        if not rows:
+            return
+    base = "\n".join([profile.rstrip(), *apl_lines(apl)])
+    sets = {f"{plan.name}_{i}": _played(apl, plan, p.test.get("filler", "")) for i, p, plans in rows for plan in plans}
+    res = simc.run(simc.build_input(base, lines, sets), run_dir / f"habits_{where}", **{"target_error": 0.2, **run})
+    dps = {ps.name: ps.dps for ps in res.profilesets}
+    for i, p, _ in rows:
+        a, b = dps.get(f"tops_{i}"), dps.get(f"you_{i}")
+        if a and b and b.mean and abs(gain := (a.mean / b.mean - 1) * 100) <= BROKEN:
+            p.gain, p.noise = gain, (a.error ** 2 + b.error ** 2) ** 0.5 / b.mean * 100
 
 
 ACTIVITY_GAP = 0.02  # casting this much less of the pull than the top players is worth a point

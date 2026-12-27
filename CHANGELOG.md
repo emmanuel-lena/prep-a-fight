@@ -5,6 +5,14 @@ the weekly release (Tuesday) publishes that section as its patch notes (`python 
 
 ## Unreleased
 
+- "Your rotation, spell by spell" now reads your whole night on a boss, for every spec, and compares it with the best players of your spec who play your hero talents (15 at most, near the top of the rankings, never the whole ladder): the resource you sit on, the spells you never press, the cooldowns you press later than they do in a phase, your DoTs and the time you spend casting. Five points at most, each with a link to the pull that shows it best.
+- Each point is tested on your character when the sim can: their way against yours, "+3% in the sim" or "no gain". Damage cooldowns are tested on the boss's own damage window once the boss is prepared.
+- A cooldown you hold for a phase like the best players do is no longer counted as missed.
+- The next night on the same boss shows what changed since the last one.
+- "Live, during the raid": after each pull, two points at most for the next one.
+- Tanks also see the big hits they take without a defensive, and healers their cooldowns against the raid's big damage and the mana they have left. Healing done is never held against you.
+- An item too new for SimulationCraft no longer stops the rotation tool: it is simmed without it, and says so.
+
 ## 0.8.32 (2026-12-09)
 
 - The tools that name spells (talents, rotation, the sheet's builds) no longer stop with "HTTP Error 400" when the game data site cannot serve a table after a game patch: the last copy is kept until it can.

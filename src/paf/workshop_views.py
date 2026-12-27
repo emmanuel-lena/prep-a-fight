@@ -764,31 +764,45 @@ def rotation(d: dict) -> str:
                    f"<span>{e(d.get('spec', ''))}</span> &middot; <span>{e(d.get('boss', ''))}</span> &middot; "
                    f"<span>{e(d.get('pull', ''))}</span> &middot; <span class='num'>{_mmss(d.get('duration'))}</span>",
                    pic=f"<span class='v-pic'>{ic}</span>" if ic else "")
-    if hl:
-        out += ("<h3>To work on</h3><ol class='todo'>" + "".join(f"<li>{e(t)}</li>" for t in hl) + "</ol>")
+    tops = d.get("tops") or {}
+    if tops.get("who"):  # the best players say it: the default rotation's own list goes (one cause, one point)
+        out += _points(tops, live=bool(d.get("live")))
     else:
-        out += "<p>Nothing stands out next to the rotation: well played.</p>"
+        if tops.get("why"):
+            out += f"<p class='ws-note'>{e(tops['why'])}</p>"
+        if hl:
+            out += ("<h3>To work on</h3><ol class='todo'>" + "".join(f"<li>{e(t)}</li>" for t in hl) + "</ol>")
+        elif not d.get("live"):
+            out += "<p>Nothing stands out next to the rotation: well played.</p>"
+    if d.get("live"):
+        return out
     cards = ""
     total = sum(c["seconds"] for c in d.get("contexts", [])) or 1
     for c in d.get("contexts", []):
         rows = ""
         for x in c["rows"][:9]:
-            gap = x["player"] - x["sim"]
-            cls_ = "far" if abs(gap) >= 0.08 else ""
+            mark = x["sim"] if x.get("tops") is None else x["tops"]
+            cls_ = "far" if abs(x["player"] - mark) >= 0.08 else ""
             rows += (f"<li class='{cls_}'><span class='l-name'><b>{e(x['name'])}</b><small>{x['per_min']:.1f}/min</small>"
                      f"</span><span class='cov'><span class='c-raid {'short' if cls_ else 'ok'}' "
                      f"style='width:{min(100, x['player'] * 100 / 0.6):.1f}%'></span><span class='c-tops' "
-                     f"style='left:{min(100, x['sim'] * 100 / 0.6):.1f}%' title='rotation'></span></span>"
-                     f"<span class='l-val'>{x['player']:.0%} <small>/ {x['sim']:.0%}</small></span></li>")
+                     f"style='left:{min(100, mark * 100 / 0.6):.1f}%'></span></span>"
+                     f"<span class='l-val'>{x['player']:.0%} <small>/ {mark:.0%}</small></span></li>")
         cards += (f"<div class='job ctx'><div class='j-head'><b>{e(c['label'])}</b><small><span class='num'>"
                   f"{_mmss(c['seconds'])}</span> &middot; {c['seconds'] / total:.0%}</small></div>"
                   f"<ul class='glist cov-list'>{rows}</ul></div>")
     if cards:
-        out += ("<h3>Your spells, by number of targets</h3><p class='ws-fine'>Bar: your share of casts; mark: the "
-                "rotation's (SimulationCraft's default rotation, your gear and talents, same number of targets); an amber bar is 8 "
-                "points or more away from it.</p>"
+        whose = "the best players'" if tops.get("who") else "SimulationCraft's default rotation"
+        out += (f"<h3>Your spells, by number of targets</h3><p class='ws-fine'>Bar: your share of casts in {e(d['pull'])}; "
+                f"mark: {whose}; amber: 8 points or more away.</p>"
                 f"<div class='jobs wide'>{cards}</div>")
-    dots = d.get("dots", [])
+    if tops.get("dots"):
+        out += "<h3>Your DoTs on the main target</h3><ul class='glist cov-list'>" + "".join(
+            f"<li><span class='l-name'><b>{e(x['name'])}</b></span><span class='cov'><span class='c-raid "
+            f"{'short' if x['player'] < x['tops'] - 0.08 else 'ok'}' style='width:{x['player'] * 100:.1f}%'></span>"
+            f"<span class='c-tops' style='left:{min(100, x['tops'] * 100):.1f}%'></span></span><span class='l-val'>"
+            f"{x['player']:.0%} <small>/ {x['tops']:.0%}</small></span></li>" for x in tops["dots"]) + "</ul>"
+    dots = [] if tops.get("dots") else d.get("dots", [])
     if dots:
         out += "<h3>Your DoTs</h3><ul class='glist items three'>" + "".join(
             f"<li><span class='dot-ic'>{x['uptime']:.0%}</span><span class='l-name'><b>{e(x['name'])}</b><small>"
@@ -797,13 +811,14 @@ def rotation(d: dict) -> str:
             + ("<br><span>as often as the rotation casts it: its own way</span>" if x.get("like_rotation") else "")
             + f"</small></span><span class='l-val {'neg' if not x.get('like_rotation') and x['early'] / x['refreshes'] >= 0.3 else ''}'>"
             f"{x['early'] / x['refreshes']:.0%}</span></li>" for x in dots if x["refreshes"]) + "</ul>"
-    cds = d.get("cooldowns", [])
+    cds, held = d.get("cooldowns", []), set(d.get("held", []))
     if cds:
         out += "<h3>Your cooldowns</h3><ul class='glist items three cds'>" + "".join(
             f"<li><span class='pips'>{'&#9679;' * x['casts']}{'&#9675;' * max(0, x['possible'] - x['casts'])}</span>"
             f"<span class='l-name'><b>{e(x['name'])}</b><small><span>every</span> {x['cooldown']:.0f} s &middot; "
-            f"{' '.join(_mmss(t) for t in x['times'][:8])}</small></span><span class='l-val "
-            f"{'neg' if x['casts'] < x['possible'] else 'pos'}'>{x['casts']}/{x['possible']}</span></li>"
+            f"{' '.join(_mmss(t) for t in x['times'][:8])}"
+            + (" &middot; held like the best players" if x["name"] in held else "") + "</small></span><span class='l-val "
+            f"{'' if x['name'] in held else 'neg' if x['casts'] < x['possible'] else 'pos'}'>{x['casts']}/{x['possible']}</span></li>"
             for x in cds) + "</ul>"
     buffs = d.get("buffs", [])
     if buffs:
@@ -818,10 +833,57 @@ def rotation(d: dict) -> str:
         out += "<h3>Resource lost</h3><ul class='hl'>" + "".join(
             f"<li class='bad'><span class='hm'>!</span><span>{e(w['builder'])}: {w['capped']}/{w['casts']} "
             f"<span>at full</span> {e(w['resource'])}</span></li>" for w in waste) + "</ul>"
-    return out + ("<p class='ws-fine'>Read from your log, for every spec alike: no analyzer written per class. The "
-                  "rotation is SimulationCraft's default one, simulated with your gear and talents of that pull on 1, "
-                  "3 and 5 targets; the number of targets comes from the enemies you hit every 5 s. A gap is a "
-                  "reading, not a fault: a mechanic, a movement or an assignment can explain it.</p>")
+    return out + ("<p class='ws-fine'>A gap is a reading, not a fault: a mechanic, a movement or an assignment can "
+                  "explain it.</p>")
+
+
+def _number(kind: str, v: float) -> str:
+    """A point's number as its unit says it: a share, presses a minute, seconds into the phase."""
+    return f"{v:.1f}/min" if kind == "press" else f"{v:+.0f} s" if kind == "place" else f"{v:.0%}"
+
+
+def _points(tops: dict, live: bool = False) -> str:
+    """What to change, from the best players of the spec: at most five rows, what the sim confirms first."""
+    from paf import icons
+
+    pulls = tops.get("pulls") or 1
+    out = (f"<h3>{'Next pull' if live else 'To work on'}</h3><p class='ws-fine'>Your {'last ' if live else ''}"
+           f"{f'{pulls} pulls' if pulls > 1 else 'pull'} next to {e(tops['who'])}.</p>")
+    rows = ""
+    for p in tops.get("points", []):
+        gain = p.get("gain")
+        if gain is None:
+            badge = "" if live else "<span class='pt-g none'>not simmed</span>"
+        elif p.get("firm"):
+            badge = f"<span class='pt-g pos' title='&plusmn;{p.get('noise') or 0:.1f}'>{_pct(gain)}<small>in the sim</small></span>"
+        else:
+            badge = "<span class='pt-g none'>no gain<small>in the sim</small></span>"
+        seen = f"{p['pulls']}/{p['of']} pulls" if p.get("of", 1) > 1 else ""
+        link = (f"<a href='{e(p['link'])}' target='_blank' rel='noopener'>pull {p['pull']} &#8599;</a>" if p.get("link")
+                else "")
+        art = icons.img(p.get("icon") or ("inv_misc_pocketwatch_01" if p["kind"] == "activity" else ""), "medium", "it-ic") or "<span class='it-ic none'></span>"
+        rows += (f"<li>{badge}{art}<span class='pt-t'><b>{e(p['text'])}</b><span>Best players: <b>{e(p['tops'])}</b></span>"
+                 f"</span><small>{' &middot; '.join(x for x in (seen, link) if x)}</small></li>")
+    out += (f"<ol class='pts{' live' if live else ''}'>{rows}</ol>" if rows else
+            "<p>You play it like the best players of your spec: nothing stands out.</p>")
+    if tops.get("price") == "prepare":
+        out += "<p class='ws-fine'><a href='/'>Prepare this boss</a> to put a % on when to press your cooldowns.</p>"
+    elif tops.get("price") == "unconfirmed":
+        out += ("<p class='ws-fine'>No % on when to press your cooldowns: this boss's damage window is not confirmed "
+                "yet.</p>")
+    if tops.get("progress"):
+        when = "This pull against the ones before" if live else "Since your last night on this boss"
+        out += f"<h3>{when}</h3><ul class='pt-p'>" + "".join(
+            f"<li><b>{e(x['what'])}</b><span>{_number(x['kind'], x['before'])} &rarr; <b>{_number(x['kind'], x['now'])}"
+            f"</b></span><small>best players: {e(x['tops'])}</small></li>" for x in tops["progress"]) + "</ul>"
+    if tops.get("alike"):
+        out += ("<p class='pt-ok'><b>Already like the best players, keep it:</b> " + ", ".join(map(e, tops["alike"]))
+                + "</p>")
+    if tops.get("dropped"):
+        out += (f"<p class='ws-fine'>Simmed without {', '.join(SLOTS.get(x, x) for x in tops['dropped'])}: this "
+                f"SimulationCraft does not know the item yet.</p>")
+    return out
+
 
 def bonusroll(d: dict) -> str:
     """Bonus rolls: each boss ranked by the mean gain of one roll (its usable items, losses as 0), its best item."""

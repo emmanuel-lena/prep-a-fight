@@ -6,7 +6,7 @@ import argparse
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from paf import __version__
 from paf.config import load_dotenv
@@ -2138,17 +2138,131 @@ def cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rotation_tops(client, enc, diff: int, cls: str, spec: str, code: str, fights: list[dict], actor: dict,
+                   details: dict | None, most: int = 0):
+    """Your pulls and the references of your spec (paf.topplay): (your plays, references, the spells of the rotation,
+    why there is no comparison)."""
+    from paf import apl, topplay
+    from paf.gamedata import talent_entry_names
+    from paf.wcl import quota_left
+
+    left, minutes = quota_left(client)
+    if left < 500:
+        return [], None, set(), (f"Warcraft Logs quota nearly used up for this hour: back in {minutes:.0f} min, run it "
+                                 f"again then.")
+    tree = ((details or {}).get("combatantInfo") or {}).get("talentTree") or []
+    entries = [int(t["id"]) for t in tree if t.get("id")]
+    names, role = talent_entry_names(), topplay.role_of(cls, spec)
+    print(f"Reading your {len(fights)} pulls...", flush=True)
+    mine = topplay.pulls_of(client, code, fights, enc.id, actor["id"], role,
+                            sorted({names.get(x, "") for x in entries} - {""}))
+    refs = topplay.references(client, enc, diff, cls, spec, topplay.hero_of(entries), skip=actor["name"],
+                              most=most or topplay.REFS,
+                              healers=max((p.healers for p in mine), default=0) if role == "healer" else 0)
+    rotation = topplay.pressed_by_most(refs.plays) if role == "healer" else apl.spells(apl.default_apl(cls, spec))
+    if not refs.enough():
+        near = f" ({refs.close} near the best on this boss)" if refs.close else ""
+        return mine, None, rotation, f"Too few top players with your hero talents to compare with{near}."
+    return mine, refs, rotation or topplay.pressed_by_most(refs.plays), ""
+
+
+def _placement_fight(enc, diff_name: str, diff: int, refs):
+    """(a one-target fight as long as the references' kills with the boss's known damage amps and Bloodlust where its
+    phases put them, phase id -> its start, ""), from the boss's prep; (None, {}, why) without one. The phases come
+    from every corpus with this boss: it is the same for every spec."""
+    import sqlite3
+    import statistics as st
+
+    from paf.config import data_dir
+    from paf.corpus.analyze import kills_filter
+    from paf.corpus.template import template_path
+    from paf.fight import Fight
+
+    path = template_path(enc.name, diff_name)
+    if not path.is_file():
+        return None, {}, "prepare"
+    prepared = Fight.load(path)
+    there: dict[int, list[float]] = {}
+    where, params = kills_filter(enc.id, diff)
+    for file in sorted(data_dir().glob("corpus-*.sqlite")):
+        con = sqlite3.connect(f"file:{file}?mode=ro", uri=True)
+        try:
+            for pid, t in con.execute(f"SELECT p.phase_id, p.t_start FROM phase p JOIN fight f "
+                                      f"USING(report, fight_id) WHERE {where}", params):
+                there.setdefault(pid, []).append(t)
+        except sqlite3.OperationalError:  # a corpus from an older version, without the table
+            continue
+        finally:
+            con.close()
+    starts = {pid: st.median(ph[2] for p in refs for ph in p.phases if ph[0] == pid)
+              for pid in {ph[0] for p in refs for ph in p.phases}}
+    old = {pid: st.median(v) for pid, v in there.items() if pid in starts}
+
+    def moved(t: float) -> float | None:
+        before = [pid for pid, s in old.items() if s <= t + 10]
+        return max(0.0, t - old[pid := max(before, key=old.get)] + starts[pid]) if before else None
+    amps = [replace(v, start=at) for v in prepared.vulnerable if (at := moved(v.start)) is not None]
+    if not amps:
+        return None, {}, "unconfirmed" if prepared.candidate_vulnerable else ""
+    lust = moved(prepared.lust_time) if prepared.lust_time is not None else None
+    return Fight(enc.name, st.median(p.duration for p in refs), lust_time=lust, vulnerable=amps), starts, ""
+
+
+def _rotation_live(args, client, enc, diff: int, code: str, who: str) -> int:
+    """The points of the last pulls, after each one, while the raid uploads its log. No sim."""
+    from paf import pulldiff, results, rotation, simc, topplay
+    from paf.gamedata import spell_cooldowns
+
+    root = simc.new_run_dir(label="rotation")
+    seen: list[int] = []
+    mine, refs, spells, why, quiet = [], None, set(), "", time.time()
+    cls = spec = ""
+    while time.time() - quiet < 30 * 60:
+        fights, actors = pulldiff.pulls(client, code, enc.id, diff, ttl=45)
+        actor = next((a for n, a in actors.items() if n.lower() == who.lower()), None)
+        new = [f for f in fights if actor and actor["id"] in (f.get("friendlyPlayers") or []) and f["id"] not in seen
+               and f["endTime"] - f["startTime"] >= 60_000]
+        if new:
+            quiet = time.time()
+            seen += [f["id"] for f in new]
+            details = rotation.player_details(client, code, new[-1], actor["id"])
+            if refs is None and not why:
+                cls, spec = rotation.spec_of(details)
+                mine, refs, spells, why = _rotation_tops(client, enc, diff, cls, spec, code, new, actor, details)
+                if not mine:  # no quota yet: tried again with the next pull
+                    why = ""
+            else:
+                mine += topplay.pulls_of(client, code, new, enc.id, actor["id"], topplay.role_of(cls, spec),
+                                         mine[-1].talents if mine else [])
+            if mine:
+                results.write(root, "rotation", dict(
+                    player=actor["name"], spec=f"{spec} {cls}", boss=enc.name, live=True,
+                    pull=f"pull {len(fights)}", duration=mine[-1].duration,
+                    tops=topplay.live(mine, refs, spells, spell_cooldowns()) if refs else {"why": why}))
+                print(f"Runs: {root}", flush=True)
+                print(f"{len(seen)} pulls read.", flush=True)
+        time.sleep(90)
+    print("No new pull for 30 minutes: the night is over.")
+    return 0
+
+
 def cmd_rotation(args: argparse.Namespace) -> int:
-    """A player's rotation in one pull, next to SimulationCraft's on the same targets (paf.rotation)."""
+    """A player's rotation over a night, next to the best players of their spec and to SimulationCraft's list."""
     import tempfile
     from pathlib import Path
 
-    from paf import apl, characters, pulldiff, results, rotation, settings, simc, tracker
+    from paf import characters, pulldiff, results, rotation, settings, simc, topplay, tracker
     from paf.gamedata import spell_cooldowns, spell_durations
+    from paf.icons import icons_for
     from paf.raidneed import guild_report, report_code
 
     client, enc, diff_name, diff = _encounter_and_difficulty(args)
     url = args.raid or _plan_raid(enc, diff_name)
+    who = args.player or next((c.name for c in characters.all_characters() if c.current), "")
+    if args.live and not args.raid:  # tonight's log, not the one the plan was made with
+        name, server, region = _active_character()
+        latest = tracker.character_report(client, name, server, region) if name and server else None
+        url = f"https://www.warcraftlogs.com/reports/{latest}" if latest else url
     if not url and settings.get("guild"):
         url = guild_report(client, settings.get("guild"), settings.get("guild_server"), settings.get("guild_region"),
                            enc.id, diff)
@@ -2156,8 +2270,9 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         print("Give a log of your raid (--raid <link>) or set your guild in the settings.")
         return 1
     code = report_code(url)
+    if args.live:
+        return _rotation_live(args, client, enc, diff, code, who)
     fights, actors = pulldiff.pulls(client, code, enc.id, diff)
-    who = args.player or next((c.name for c in characters.all_characters() if c.current), "")
     actor = next((a for n, a in actors.items() if n.lower() == who.lower()), None) if who else None
     if not actor:
         print(f"{who or 'Nobody'} is not in this log: give the player with --player.")
@@ -2171,61 +2286,105 @@ def cmd_rotation(args: argparse.Namespace) -> int:
     if not fight:
         print(f"No pull of {enc.name} {diff_name} in this log.")
         return 1
-    cls, spec = rotation.spec_of(rotation.player_details(client, code, fight, actor["id"]))
+    details = rotation.player_details(client, code, fight, actor["id"])
+    cls, spec = rotation.spec_of(details)
     print(f"Reading {actor['name']}'s pull {fight['id']} ({spec} {cls})...", flush=True)
-    log = rotation.fetch(client, code, fight, actor["id"], actor["name"])
-    spells = apl.spells(apl.default_apl(cls, spec))
-    r = rotation.review(log, actor["name"], f"{spec} {cls}", f"pull {fight['id']}", spell_cooldowns(),
-                        spell_durations(), spells)
-    profile = rotation.profile_from_pull(client, code, fight, actor)
-    if profile and spells:
-        print("Simulating the same character with the default rotation on 1, 3 and 5 targets...", flush=True)
-        windows = rotation.targets_per_window(client, code, fight, actor["id"])
-        sims = {k: rotation.sim_casts(profile, n, Path(tempfile.mkdtemp(prefix="paf-rot-")))
-                for k, n in rotation.SIM_TARGETS.items()}
-        r.contexts = rotation.contexts(log, windows, sims, spells)
-    else:
-        print("  no SimulationCraft comparison: the log lacks this player's gear or talents, or simc has no APL")
-    try:  # the buffs next to the top players' of the spec, when its corpus has this boss
-        from paf.corpus import db
-        from paf.pulldiff import _table
-
-        tops = rotation.tops_buffs(db.connect(db.db_path(cls, spec)), enc.id, diff)
-        if tops:
-            table = _table(client, code, fight["id"], actor["id"], "Buffs")
-            total = (table.get("totalTime") or 1)
-            mine = {a.get("guid"): (a.get("name", ""), (a.get("totalUptime") or 0) / total)
-                    for a in table.get("auras") or []}
-            r.buffs = rotation.buff_rows(mine, tops)
-    except Exception as ex:  # noqa: BLE001 - a part of the review: never fails it
-        print(f"  buffs next to the top players: skipped ({str(ex)[:100]})")
     root = simc.new_run_dir(label="rotation")
-    tops_busy, tops = None, {}
-    try:  # what the top players of the spec do: their casting share and their casts a kill (its corpus)
-        from paf import review as review_mod
-        from paf.corpus import db
-
-        con = db.connect(db.db_path(cls, spec))
-        tops_busy = review_mod.tops_activity(con, enc.id, diff, spec)[0]
-        tops = rotation.tops_casts(con, enc.id, diff, spec)
-    except Exception as ex:  # noqa: BLE001 - a part of the review: never fails it
-        print(f"  the top players' activity: skipped ({str(ex)[:100]})")
-    values = {}
-    missed = [c.name for c in r.cooldowns if c.possible > c.casts]
+    night = [fight] if args.pull or args.best_pull else [
+        f for f in fights if f["endTime"] - f["startTime"] >= topplay.LONG * 1000
+        and actor["id"] in (f.get("friendlyPlayers") or [])] or [fight]
+    mine, refs, spells, why = _rotation_tops(client, enc, diff, cls, spec, code, night, actor, details,
+                                             topplay.FEW_REFS if args.best_pull else 0)
+    cooldowns, role = spell_cooldowns(), topplay.role_of(cls, spec)
+    points, alike = topplay.compare(mine, refs.plays, spells, cooldowns, role) if refs and mine else ([], [])
+    best = next((p for p in mine if p.pull == fight["id"]), None)
+    log = rotation.fetch(client, code, fight, actor["id"], actor["name"], best.duration if best else None)
+    r = rotation.review(log, actor["name"], f"{spec} {cls}", f"pull {fight['id']}", cooldowns, spell_durations(),
+                        spells)
+    profile = rotation.profile_from_pull(client, code, fight, actor) if role != "healer" else None
+    dropped: list[str] = []
+    if profile and spells:
+        try:
+            profile, dropped = rotation.known_items(profile, root)
+            print("Simulating the same character with the default rotation on 1, 3 and 5 targets...", flush=True)
+            windows = rotation.targets_per_window(client, code, fight, actor["id"])
+            sims = {k: rotation.sim_casts(profile, n, Path(tempfile.mkdtemp(prefix="paf-rot-")))
+                    for k, n in rotation.SIM_TARGETS.items()}
+            r.contexts = rotation.contexts(log, windows, sims, spells)
+            if refs:
+                rotation.with_tops(r.contexts, {c.key: topplay.shares(refs.plays, c.key, spells) for c in r.contexts})
+        except simc.SimcError as ex:  # the comparison with the top players needs no sim: it stays
+            print(f"  the sims: skipped ({str(ex)[:120]})")
+            profile = None
+    elif role != "healer":
+        print("  no SimulationCraft comparison: the log lacks this player's gear or talents, or simc has no list")
+    placed, ids = "", {n: i for p in (refs.plays if refs else []) for n, i in p.ids.items()}
+    if refs and best:
+        r.buffs = rotation.buff_rows(best.buffs, topplay.buffs(refs.plays))
+        r.waste = []  # a resource at its cap is one of the points, against theirs: energy fills by itself
+    if profile and points:
+        print("Simulating the top players' way against yours...", flush=True)
+        fight_model, starts, placed = _placement_fight(enc, diff_name, diff, refs.plays)
+        try:
+            rotation.habit_values(profile, points, root, fight_model, starts,
+                                  {n: cooldowns[i][0] for n, i in ids.items() if i in cooldowns})
+        except simc.SimcError as ex:  # unpriced, the points stay
+            print(f"  not priced ({str(ex)[:120]})")
+    values, missed = {}, [c.name for c in r.cooldowns if c.possible > c.casts]
+    if refs and best:  # held as the top players hold it: nothing missed
+        missed = [n for n in missed if topplay.expected(n, refs.plays, best)
+                  > next(c.casts for c in r.cooldowns if c.name == n) + 0.5]
     if profile and missed:
         print("Pricing the cooldowns not pressed (SimulationCraft, the same character)...", flush=True)
         try:
             values = rotation.cooldown_values(profile, missed, log.duration, root)
         except Exception as ex:  # noqa: BLE001 - unpriced, the points stay
             print(f"  cooldown values: skipped ({str(ex)[:100]})")
-    found = rotation.findings(r, log, tops_busy, tops, values)
-    for f in found[:6]:
-        cost = "" if f.cost is None else f"{'about ' if f.approx else ''}-{f.cost:.1f}% DPS: "
-        print(f"  {cost}{f.text}" + (f" ({f.tops})" if f.tops else ""))
-    results.write(root, "rotation", dict(rotation.to_dict(r), boss=enc.name, kill=bool(fight["kill"]), findings=[
-        dict(vars(f), link=rotation.log_link(code, fight, actor["id"], f.at)) for f in found]))
+    by_id = {f["id"]: f for f in fights}
+
+    def link(pull: int | None, at: float | None) -> str:
+        return rotation.log_link(code, by_id[pull], actor["id"], at) if pull in by_id else ""
+    tops = {"why": why}
+    if refs and mine:
+        points = topplay.in_order(points)
+        tops = {"who": refs.label(), "pulls": len(mine), "alike": alike, "dropped": dropped,
+                "points": [topplay.say(p, link) for p in points[:topplay.SHOWN]],
+                "dots": topplay.dots(mine, refs.plays),
+                "price": "" if not any(p.kind == "place" and p.gain is None for p in points) else placed}
+        art = icons_for({p["name"]: f"spell={i}" for p in tops["points"]
+                         if (i := ids.get(p["name"].split(", ")[0]))})
+        for p in tops["points"]:
+            p["icon"] = art.get(p["name"], "")
+        at = _report_start(client, code)
+        who_key = (actor["name"], cls, spec, enc.id, diff)
+        if at and len(mine) == len(night) and not args.pull and not args.best_pull:
+            last = topplay.last_night(*who_key, before=at)
+            if last:
+                old = topplay.compare(last[1], refs.plays, spells, cooldowns, role)[0]
+                tops["before"], tops["progress"] = last[0], topplay.progress(old[:topplay.SHOWN], last[1], mine)
+            topplay.keep_night(*who_key, code, at, mine)
+    held = {c.name for c in r.cooldowns if c.possible > c.casts} - set(missed) if refs and best else set()
+    found = [f for f in rotation.findings(r, log, None, {}, values) if not (f.kind == "cooldown" and f.name in held)
+             and not (refs and f.text.split(":")[0] in held)]
+    for p in tops.get("points", []):
+        gain = "" if p["gain"] is None else f"{p['gain']:+.1f}% in the sim: "
+        print(f"  {gain}{p['text']} (top players: {p['tops']})")
+    findings = [dict(vars(f), link=rotation.log_link(code, fight, actor["id"], f.at)) for f in found]
+    firm = [dict(cost=p["gain"] if p["firm"] else None, noise=p["noise"], text=p["text"],
+                 tops=f"the best players: {p['tops']}", at=p["at"],
+                 link=p["link"], kind=p["kind"], name=p["name"], weight=1.0, approx=False)
+            for p in tops.get("points", []) if p["firm"] or not p["tested"]]
+    results.write(root, "rotation", dict(rotation.to_dict(r), boss=enc.name, kill=bool(fight["kill"]), tops=tops,
+                                         held=sorted(held), findings=firm + findings))
     print(f"Runs: {root}")
     return 0
+
+
+def _report_start(client, code: str) -> float:
+    """When a log starts (seconds since 1970), 0 when Warcraft Logs does not say."""
+    rep = client.query("query($c:String!){ reportData { report(code:$c) { startTime } } }", {"c": code},
+                       cache_ttl=86400)["reportData"]["report"] or {}
+    return (rep.get("startTime") or 0) / 1000
 
 
 def cmd_raid(args: argparse.Namespace) -> int:
@@ -3116,14 +3275,16 @@ def build_parser() -> argparse.ArgumentParser:
                                     "without a death, else the best wipe and the kill)")
     df.set_defaults(func=cmd_diff)
 
-    ro = sub.add_parser("rotation", help="a player's rotation in one pull, next to SimulationCraft's default "
-                                         "rotation with their gear and talents, in single target, cleave and AoE")
+    ro = sub.add_parser("rotation", help="a player's rotation over a night, next to the best players of their "
+                                         "spec and to SimulationCraft's default rotation")
     ro.add_argument("boss")
     ro.add_argument("--difficulty", choices=["lfr", "normal", "heroic", "mythic"])
     ro.add_argument("--raid", help="link to one of your raid's logs (default: the boss plan's or your guild's)")
     ro.add_argument("--player", help="the player (default: your active character)")
-    ro.add_argument("--pull", type=int, help="a pull number of the log (default: the player's best pull without a "
-                                             "death)")
+    ro.add_argument("--pull", type=int, help="one pull number of the log (default: every pull of the night over "
+                                             "2 min)")
+    ro.add_argument("--best-pull", action="store_true", help=argparse.SUPPRESS)  # your last raid: one pull a boss
+    ro.add_argument("--live", action="store_true", help="during the raid: after each pull, what to change in the next")
     ro.set_defaults(func=cmd_rotation)
 
     rd = sub.add_parser("raid", help="pad the adds or stay on the boss, from your raid's composition and DPS")

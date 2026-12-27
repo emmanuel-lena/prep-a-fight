@@ -22,6 +22,8 @@ def test_curated_forms_make_the_right_command_lines():
     assert workshop.args("talents", {"boss": ["3470"], "difficulty": ["heroic"]})[:4] == ["talents", "3470",
                                                                                          "--difficulty", "heroic"]
     assert workshop.args("talents", {"difficulty": ["heroic"]}) is None  # a boss is needed
+    assert workshop.args("rotation", dict(f, live=["1"]))[-1] == "--live"
+    assert "--live" not in workshop.args("rotation", dict(f, live=[""]))
     assert "--boss" not in workshop.args("topgear", {"boss": [""], "difficulty": ["mythic"]})  # the training dummy
 
 

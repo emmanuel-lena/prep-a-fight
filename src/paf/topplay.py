@@ -21,6 +21,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
 
 from paf.config import data_dir
 
@@ -29,6 +30,10 @@ MIN_REFS = 5
 CLOSE = 0.10  # a reference's DPS, at most this far under the third ranked
 AGREE = 0.8
 KEEP = 7 * 86400
+LONG = 120  # seconds: a shorter pull is an opener
+SHOWN = 5
+FEW_REFS = 8  # for "Your last raid", which reads every boss of the night by itself
+LIVE_PULLS, LIVE_SHOWN = 4, 2
 VERSION = 1  # of the stored plays: another version is read again
 
 POINTS = {4: 1, 5: 1, 7: 10, 9: 1, 12: 1, 16: 1, 19: 1}  # resources counted in points: the log's unit for one
@@ -62,6 +67,10 @@ class Play:
     seconds: dict[str, float] = field(default_factory=dict)  # context (st, cleave, aoe) -> seconds
     casts: dict[str, dict[str, int]] = field(default_factory=dict)  # context -> spell -> presses
     talents: list[str] = field(default_factory=list)
+    hits: list[tuple[str, int, int]] = field(default_factory=list)  # a tank: (boss spell, big hits, with a defensive)
+    mana: list[tuple[float, float]] = field(default_factory=list)  # a healer: (t, share left), every 15 s
+    big: list[float] = field(default_factory=list)  # a healer: when the raid takes the most damage
+    healers: int = 0
     dps: float = 0.0
     rank: int = 0
     pull: int = 0
@@ -212,9 +221,55 @@ def reduce(casts: list[dict], gains: list[dict], damage: list[dict], debuffs: li
     return play
 
 
+HIT = 0.35  # a hit of this share of the tank's health before mitigation is one to answer
+MANA_STEP = 15.0
+
+
+def tank_hits(taken: list[dict], names: dict[int, str], until: float, t0: float) -> list[tuple[str, int, int]]:
+    """Each boss spell's big hits on the tank and how many found a defensive up (the auras a hit is logged with)."""
+    from paf.defensives import DEFENSIVES
+
+    health = max((e.get("maxHitPoints") or 0 for e in taken), default=0)
+    by: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for e in taken:
+        raw = e.get("unmitigatedAmount") or e.get("amount") or 0
+        if e.get("type") != "damage" or not health or raw < HIT * health or (e["timestamp"] - t0) / 1000 > until:
+            continue
+        up = any(int(b) in DEFENSIVES for b in (e.get("buffs") or "").split(".") if b.isdigit())
+        by[names.get(e.get("abilityGameID"), "?")][0] += 1
+        by[names.get(e.get("abilityGameID"), "?")][1] += up
+    return [(n, a, b) for n, (a, b) in by.items()]
+
+
+def mana_left(casts: list[dict], until: float, t0: float) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for e in casts:
+        t = (e["timestamp"] - t0) / 1000
+        r = next((r for r in e.get("classResources") or [] if r.get("type") == 0 and r.get("max")), None)
+        if r and t <= until and (not out or t >= out[-1][0] + MANA_STEP):
+            out.append((round(t, 1), round(r["amount"] / r["max"], 3)))
+    return out
+
+
+def raid_hits(client, code: str, f: dict, ttl: float | None) -> list[float]:
+    """When the raid takes the most damage in a pull (paf.healer.moments on this pull's own curve)."""
+    from paf.healer import GRAPH, STEP, moments, series_of
+
+    g = client.query(GRAPH, {"c": code, "f": [f["id"]], "a": f["startTime"], "b": f["endTime"]},
+                     cache_ttl=ttl)["reportData"]["report"]["graph"]
+    step, series = series_of(g.get("data", g) if isinstance(g, dict) else {})
+    raid = [sum(x) for x in zip_longest(*series.values(), fillvalue=0.0)]
+    if not raid or not step:
+        return []
+    width = max(1, round(STEP / step))
+    curve = [sum(raid[i:i + width]) / len(raid[i:i + width]) for i in range(0, len(raid), width)]
+    return [m.t for m in moments(curve, [])]
+
+
 def read(client, code: str, fight_id: int, encounter_id: int, *, actor_id: int | None = None, name: str = "",
-         cls: str = "", ttl: float | None = 86400) -> Play | None:
-    """The play of one player in one pull (about 10 Warcraft Logs points). By actor id, else by name and class."""
+         cls: str = "", role: str = "dps", ttl: float | None = 86400) -> Play | None:
+    """The play of one player in one pull (about 10 Warcraft Logs points). By actor id, else by name and class.
+    role: "tank" reads the hits they take, "healer" their mana and the raid's damage."""
     from paf.pulldiff import SOURCE_TABLE
     from paf.rotation import _events
 
@@ -246,7 +301,28 @@ def read(client, code: str, fight_id: int, encounter_id: int, *, actor_id: int |
     play = reduce(casts, gains, damage, debuffs, (table.get("data", table) or {}).get("auras") or [], names, phases,
                   f["startTime"], f["endTime"], died)
     play.pull = fight_id
+    if role == "tank":
+        play.hits = tank_hits(_events(client, code, f, "DamageTaken", ttl=ttl, s=actor_id), names, play.duration,
+                              f["startTime"])
+    elif role == "healer":
+        play.mana = mana_left(casts, play.duration, f["startTime"])
+        play.big = [t for t in raid_hits(client, code, f, ttl) if t < play.duration]
+        play.healers = healer_count(client, code, fight_id, ttl)
     return play
+
+
+def healer_count(client, code: str, fight_id: int, ttl: float | None = 86400) -> int:
+    from paf.rotation import DETAILS
+
+    d = client.query(DETAILS, {"c": code, "f": [fight_id]}, cache_ttl=ttl)["reportData"]["report"]["playerDetails"]
+    d = (d or {}).get("data", d) or {}
+    return len((d.get("playerDetails", d) or {}).get("healers") or [])
+
+
+def role_of(cls: str, spec: str) -> str:
+    from paf.healroles import HEALERS, TANKS
+
+    return "healer" if (cls, spec) in HEALERS else "tank" if (cls, spec) in TANKS else "dps"
 
 
 # --- the references ---------------------------------------------------------------------------------------------------
@@ -283,7 +359,7 @@ def _entries(row: dict) -> list[int]:
     return [int(t["talentID"]) for t in row.get("talents") or [] if t.get("talentID")]
 
 
-def pick(kills: list, hero: str, skip: str = "") -> tuple[list, int]:
+def pick(kills: list, hero: str, skip: str = "", most: int = REFS) -> tuple[list, int]:
     """The ranked kills (paf.corpus.collect.RankedKill) that are references, best first, and how many are near the
     best whatever their hero talents."""
     kills = sorted((k for k in kills if k.row.get("amount") and k.row.get("name") != skip),
@@ -292,28 +368,45 @@ def pick(kills: list, hero: str, skip: str = "") -> tuple[list, int]:
         return [], 0
     floor = (1 - CLOSE) * float(kills[min(2, len(kills) - 1)].row["amount"])
     near = [k for k in kills if float(k.row["amount"]) >= floor]
-    return [k for k in near if not hero or hero_of(_entries(k.row)) == hero][:REFS], len(near)
+    return [k for k in near if not hero or hero_of(_entries(k.row)) == hero][:most], len(near)
 
 
-def _store(cls: str, spec: str, encounter_id: int, difficulty: int, hero: str):
-    slug = re.sub(r"[^a-z0-9]+", "-", f"{cls}-{spec}-{encounter_id}-{difficulty}-{hero}".lower()).strip("-")
+def _store(cls: str, spec: str, encounter_id: int, difficulty: int, hero: str, healers: int = 0):
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{cls}-{spec}-{encounter_id}-{difficulty}-{hero}"
+                  f"{f'-{healers}h' if healers else ''}".lower()).strip("-")
     return data_dir() / "plays" / f"{slug}.json"
 
 
+def _healers(client, k, ttl: float | None) -> int:
+    from paf.wcl import WCLError
+
+    try:
+        return healer_count(client, k.report, k.fight_id, ttl)
+    except (WCLError, KeyError, TypeError):
+        return 0
+
+
 def references(client, enc, difficulty: int, cls: str, spec: str, hero: str = "", *, skip: str = "",
-               ttl: float | None = None, log: Callable[[str], None] = print) -> References:
-    """The references of a spec on a boss, read once a week and kept without a name."""
+               healers: int = 0, most: int = REFS, ttl: float | None = None,
+               log: Callable[[str], None] = print) -> References:
+    """The references of a spec on a boss, read once a week and kept without a name. healers: for a healer, the
+    healers of your raid: one of four does not play like one of five, and the rank by healing depends on it. most: how
+    many (about 8 Warcraft Logs points each); a smaller set is completed when more are asked."""
     from paf.corpus.collect import enumerate_kills
     from paf.gamedata import talent_entry_names
     from paf.wcl import WCLError
 
-    path = _store(cls, spec, enc.id, difficulty, hero)
+    path, role = _store(cls, spec, enc.id, difficulty, hero, healers), role_of(cls, spec)
     if path.is_file():
         d = json.loads(path.read_text(encoding="utf-8"))
-        if d.get("version") == VERSION and time.time() - d.get("at", 0) < KEEP:
+        if d.get("version") == VERSION and d.get("asked", 0) >= most and time.time() - d.get("at", 0) < KEEP:
             return References([Play.load(p) for p in d["plays"]], d["ranked"], d["close"], hero)
     kills = enumerate_kills(client, enc, difficulty, cls, spec, count=100, log=log)
-    chosen, close = pick(kills, hero, skip)
+    chosen, close = pick(kills, hero, skip, most if not healers else len(kills))
+    if healers:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(lambda k: _healers(client, k, ttl), chosen[:3 * REFS]))
+        chosen = [k for k, n in zip(chosen, counts, strict=False) if n == healers][:most]
     out = References([], len(kills), close, hero)
     if len(chosen) < MIN_REFS:
         return out
@@ -322,7 +415,7 @@ def references(client, enc, difficulty: int, cls: str, spec: str, hero: str = ""
 
     def one(k) -> Play | None:
         try:
-            p = read(client, k.report, k.fight_id, enc.id, name=k.row["name"], cls=cls, ttl=ttl)
+            p = read(client, k.report, k.fight_id, enc.id, name=k.row["name"], cls=cls, role=role, ttl=ttl)
         except (WCLError, KeyError, IndexError, TypeError) as ex:  # a private or broken log: one reference fewer
             log(f"  one of them could not be read ({str(ex)[:80]})")
             return None
@@ -335,7 +428,7 @@ def references(client, enc, difficulty: int, cls: str, spec: str, hero: str = ""
     if out.enough():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"version": VERSION, "at": time.time(), "ranked": out.ranked, "close": out.close,
-                                    "plays": [asdict(p) for p in out.plays]}), encoding="utf-8")
+                                    "asked": most, "plays": [asdict(p) for p in out.plays]}), encoding="utf-8")
     return out
 
 
@@ -476,7 +569,8 @@ def _ids(refs: list[Play]) -> dict[str, int]:
     return {n: i for p in refs for n, i in p.ids.items()}
 
 
-def never_pressed(mine: list[Play], refs: list[Play], long: set[str]) -> list[Point]:
+def never_pressed(mine: list[Play], refs: list[Play], long: set[str], rotation: set[str] = frozenset()
+                  ) -> list[Point]:
     """The cooldowns the references press in the time you were alive and you do not press at all."""
     alive = [p for p in mine if p.duration >= 60]
     out = []
@@ -487,7 +581,7 @@ def never_pressed(mine: list[Play], refs: list[Play], long: set[str]) -> list[Po
         if sum(x > 0 for x in each) >= AGREE * len(refs):
             out.append(Point("press", name, f"{name}: you never press it.", f"{st.median(each):.1f} a minute", 0.5,
                              len(alive), len(alive), alive[-1].pull, None,
-                             {"kind": "press", "spell": name, "targets": 1}))
+                             {"kind": "press", "spell": name, "targets": 1, "filler": _filler(mine, rotation, name)}))
     return out
 
 
@@ -525,12 +619,12 @@ def spells(mine: list[Play], refs: list[Play], rotation: set[str]) -> list[Point
                 continue
             weight = secs / sum(sum(p.seconds.values()) for p in mine)
             low = [p for p in mine if p.seconds.get(ctx, 0) >= MIN_CONTEXT]
-            did = f"{per_min:.1f} a minute" if per_min else "never"
-            point = Point("press", name, f"{name}: you press it {did} on {words}.",
+            did = f"you press it {per_min:.1f} times a minute" if per_min else "you never press it"
+            point = Point("press", name, f"{name}: {did} on {words}.",
                           f"{their_min:.1f} a minute", max(tops - you, 0.02) * (0.5 + weight),
                           sum(share([p])[1] <= 0.75 * their_min for p in low), len(low),
                           _worst(low, lambda p: share([p])[1]),
-                          test={"kind": "press", "spell": name, "targets": 1 if ctx == "st" else 2,
+                          test={"kind": "press", "spell": name, "ctx": ctx, "targets": 1 if ctx == "st" else 2,
                                 "filler": _filler(mine, rotation, name, ctx)})
             if best is None or point.gap > best.gap:
                 best = point
@@ -589,12 +683,14 @@ def placement(mine: list[Play], refs: list[Play], cooldowns: dict[int, tuple[flo
         lead = max(by, key=lambda n: (len(by[n]), cooldowns.get(ids[n], (0, 1))[0]))
         names = sorted((n for n in by if len(by[n]) == len(by[lead])), key=lambda n: (n != lead, n))[:3]
         cases = by[lead]
-        said = sorted({f"+{d:.0f} s" if d >= 0 else "not pressed" for _, d, _ in cases})
+        when = sorted(round(d) for _, d, _ in cases if d >= 0)
+        said = [f"{when[0]}-{when[-1]} s" if when[0] != when[-1] else f"{when[0]} s"] if when else []
+        said += ["not pressed"] if any(d < 0 for _, d, _ in cases) else []
         worst = max(cases, key=lambda c: abs(c[1] - c[2]) if c[1] >= 0 else 99)
         start = next(ph[2] for ph in worst[0].phases if ph[0] == pid)
         far = abs(worst[1] - worst[2]) if worst[1] >= 0 else 30
         out.append(Point("place", ", ".join(names),
-                         f"{', '.join(names)}: {', '.join(said)} into {phase or 'the pull'}.", f"+{worst[2]:.0f} s",
+                         f"{', '.join(names)}: {' or '.join(said)} into {phase or 'the pull'}.", f"{worst[2]:.0f} s",
                          0.1 + 0.4 * min(1.0, far / 30) * len(cases) / seen[(pid, lead)], len(cases),
                          seen[(pid, lead)], worst[0].pull, round(start + worst[2], 1),
                          test={"kind": "place", "spells": names, "phase": pid, "yours": worst[1], "tops": worst[2]}))
@@ -642,8 +738,228 @@ def activity(mine: list[Play], refs: list[Play]) -> list[Point]:
                   tops - you, sum(r[2] - r[1] >= ACTIVE_GAP / 2 * r[3] for r in rows), len(rows), worst[0].pull)]
 
 
-def compare(mine: list[Play], refs: list[Play], rotation: set[str], cooldowns: dict[int, tuple[float, int]]
-            ) -> tuple[list[Point], list[str]]:
+def tanking(mine: list[Play], refs: list[Play]) -> list[Point]:
+    """The big hits a tank takes with no defensive up, and the mitigation they keep up (a buff of their own spell)."""
+    def covered(plays: list[Play]) -> tuple[float, int]:
+        n, up = (sum(h[i] for p in plays for h in p.hits) for i in (1, 2))
+        return (up / n if n else 0.0), n
+    out = []
+    you, n = covered(mine)
+    each = [covered([p])[0] for p in refs if covered([p])[1] >= 5]
+    if n >= 8 and len(each) >= MIN_REFS and st.median(each) - you >= SPEND_GAP and agree(you, each):
+        bare: Counter = Counter()
+        for p in mine:
+            bare.update({name: a - b for name, a, b in p.hits})
+        low = [p for p in mine if covered([p])[1] >= 3]
+        out.append(Point("hits", "defensives", f"{you:.0%} of the big hits find a defensive up; most often bare: "
+                         f"{', '.join(x for x, _ in bare.most_common(2))}.", f"{st.median(each):.0%}",
+                         st.median(each) - you, sum(covered([p])[0] < st.median(each) - SPEND_GAP / 2 for p in low),
+                         len(low), _worst(low, lambda p: covered([p])[0])))
+    long = [p for p in mine if p.duration >= 90]
+    names = {n for p in refs for n, _ in p.buffs.values()} & {n for p in refs for _, n in p.presses}
+    for name in sorted(names):
+        def up(p: Play, name=name) -> float:
+            return max((u for n, u in p.buffs.values() if n == name), default=0.0)
+        theirs = [up(p) for p in refs]
+        if not long or st.median(theirs) < 0.25:
+            continue
+        you = sum(up(p) * p.duration for p in long) / sum(p.duration for p in long)
+        if st.median(theirs) - you >= 0.10 and agree(you, theirs):
+            out.append(Point("dot", name, f"{name}: up {you:.0%} of the time.", f"{st.median(theirs):.0%}",
+                             st.median(theirs) - you, sum(up(p) < st.median(theirs) - 0.05 for p in long), len(long),
+                             _worst(long, up)))
+    return out
+
+
+BEFORE, AFTER = 5.0, 8.0  # seconds around a big moment of raid damage: a press there answers it (paf.healer.ANSWER)
+MANA_GAP = 0.15
+
+
+def healing(mine: list[Play], refs: list[Play], long: set[str]) -> list[Point]:
+    """A healer's cooldowns against the raid's big moments, and the mana left. Healing per second and overhealing are
+    the raid's as much as yours: never a point."""
+    def answered(plays: list[Play]) -> tuple[float, int]:
+        ts = [(p, t) for p in plays if p.big for t, n in p.presses if n in long]
+        return (sum(any(b - BEFORE <= t <= b + AFTER for b in p.big) for p, t in ts) / len(ts) if ts else 0.0), len(ts)
+    out = []
+    you, n = answered(mine)
+    each = [answered([p])[0] for p in refs if answered([p])[1] >= 3]
+    if n >= 5 and len(each) >= MIN_REFS and st.median(each) - you >= SPEND_GAP and agree(you, each):
+        low = [p for p in mine if answered([p])[1] >= 2]
+        out.append(Point("heal", "cooldowns", f"{you:.0%} of your cooldowns meet a big moment of raid damage.",
+                         f"{st.median(each):.0%}", st.median(each) - you,
+                         sum(answered([p])[0] < st.median(each) - SPEND_GAP / 2 for p in low), len(low),
+                         _worst(low, lambda p: answered([p])[0])))
+    rows = []
+    for p in mine:
+        if p.duration < 180 or not p.mana:
+            continue
+        end, left = p.mana[-1]
+        theirs = [m for r in refs if (m := next((x for t, x in r.mana if t >= end), None)) is not None]
+        if len(theirs) >= MIN_REFS:
+            rows.append((left - st.median(theirs), left, st.median(theirs), theirs, p))
+    if rows:
+        gap, left, tops, theirs, p = max(rows, key=lambda r: r[1])
+        if gap >= MANA_GAP and agree(left, theirs) and sum(r[0] >= MANA_GAP / 2 for r in rows) * 2 >= len(rows):
+            out.append(Point("mana", "mana", f"Up to {left:.0%} of your mana is left when the pull ends: room to cast "
+                             f"more.", f"{tops:.0%} at the same time", gap, sum(r[0] >= MANA_GAP / 2 for r in rows),
+                             len(rows), p.pull))
+    return out
+
+
+def pressed_by_most(refs: list[Play]) -> set[str]:
+    """The rotation of a spec SimC has no list for (healers): the spells nearly all the references press."""
+    from paf.apl import norm
+    from paf.tracker import kind
+
+    seen: Counter = Counter()
+    for p in refs:
+        n = Counter(x for _, x in p.presses)
+        seen.update(x for x, k in n.items() if k / p.duration * 60 >= 0.25 and not kind(x, p.ids.get(x, 0)))
+    return {norm(x) for x, k in seen.items() if k >= AGREE * len(refs)}
+
+
+def measure(p: Point, plays: list[Play]) -> float | None:
+    """The number of a point over other pulls (another night), None when they do not say it."""
+    total = sum(x.duration for x in plays)
+    if p.kind == "points":
+        share, n = _spend_share(plays, p.test["resource"], p.test["at"])
+        return share if n >= MIN_CHOICES else None
+    if p.kind == "press":
+        ctx = p.test.get("ctx")
+        n = sum(x.casts.get(ctx, {}).get(p.name, 0) if ctx else sum(m == p.name for _, m in x.presses) for x in plays)
+        secs = sum(x.seconds.get(ctx, 0) for x in plays) if ctx else total
+        return n / secs * 60 if secs >= MIN_CONTEXT else None
+    if p.kind == "dot":
+        return sum(max([x.dots.get(p.name, 0.0), *(u for m, u in x.buffs.values() if m == p.name)]) * x.duration
+                   for x in plays) / total if total else None
+    if p.kind == "activity":
+        return sum(x.active for x in plays) / total if total else None
+    if p.kind == "place":
+        d = [t for x in plays for ph in x.phases if ph[0] == p.test["phase"]
+             if (t := _first(x, p.test["spells"][0], ph[2], ph[3])) is not None]
+        return st.mean(d) if d else None
+    return None
+
+
+def progress(points: list[Point], before: list[Play], now: list[Play]) -> list[dict]:
+    """The points of the last night on this boss: their number then and tonight."""
+    out = []
+    for p in points:
+        a, b = measure(p, before), measure(p, now)
+        if a is not None and b is not None:
+            what = {"points": f"{p.name} at {p.test.get('at')} {WORDS.get(p.test.get('resource'), '')}",
+                    "activity": "Time casting"}.get(p.kind, p.name)
+            out.append({"what": what, "kind": p.kind, "before": round(a, 3), "now": round(b, 3), "tops": p.tops})
+    return out
+
+
+def _nights(who: str, cls: str, spec: str, encounter_id: int, difficulty: int):
+    slug = re.sub(r"[^\w]+", "-", f"{who}-{cls}-{spec}-{encounter_id}-{difficulty}".lower()).strip("-")
+    return data_dir() / "plays" / "nights" / slug
+
+
+def keep_night(who: str, cls: str, spec: str, encounter_id: int, difficulty: int, code: str, at: float,
+               plays: list[Play]) -> None:
+    """Your pulls of a night, on your computer only, for the next one to compare with."""
+    folder = _nights(who, cls, spec, encounter_id, difficulty)
+    folder.mkdir(parents=True, exist_ok=True)
+    d = {"version": VERSION, "at": at, "plays": [asdict(p) for p in plays]}
+    (folder / f"{code}.json").write_text(json.dumps(d), encoding="utf-8")
+
+
+def last_night(who: str, cls: str, spec: str, encounter_id: int, difficulty: int, before: float
+               ) -> tuple[float, list[Play]] | None:
+    """(date, pulls) of the last night kept on this boss that started before this one."""
+    found = []
+    for f in _nights(who, cls, spec, encounter_id, difficulty).glob("*.json"):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        if d.get("version") == VERSION and d["at"] < before - 3600:
+            found.append((d["at"], d["plays"]))
+    if not found:
+        return None
+    at, plays = max(found, key=lambda x: x[0])
+    return at, [Play.load(p) for p in plays]
+
+
+def expected(name: str, refs: list[Play], play: Play) -> float:
+    """How often the references press a spell in the phases of this pull, each as long as it lasted: a cooldown they
+    hold too is not one you missed."""
+    total = 0.0
+    for pid, _, a, b, _ in play.phases:
+        each = [sum(n == name and ph[2] <= t < min(ph[3], ph[2] + b - a) for t, n in r.presses)
+                for r in refs for ph in r.phases if ph[0] == pid]
+        total += st.median(each) if each else 0.0
+    return total
+
+
+def shares(plays: list[Play], ctx: str, rotation: set[str]) -> dict[str, float]:
+    """Normalized spell -> the median share of the presses it gets in a context."""
+    from paf.apl import norm
+
+    rows = []
+    for p in plays:
+        by = {norm(n): c for n, c in p.casts.get(ctx, {}).items() if norm(n) in rotation}
+        if p.seconds.get(ctx, 0) >= MIN_CONTEXT and by:
+            rows.append({n: c / sum(by.values()) for n, c in by.items()})
+    return {n: st.median(r.get(n, 0.0) for r in rows) for n in {x for r in rows for x in r}} if rows else {}
+
+
+def dots(mine: list[Play], refs: list[Play]) -> list[dict]:
+    """Your DoTs' uptime on the main target over the night, next to theirs."""
+    total = sum(p.duration for p in mine) or 1
+    out = []
+    for name in {n for p in [*mine, *refs] for n in p.dots}:
+        tops = st.median(p.dots.get(name, 0.0) for p in refs)
+        if tops >= 0.25:  # a DoT, not a cooldown's mark on the target
+            you = sum(p.dots.get(name, 0.0) * p.duration for p in mine) / total
+            out.append({"name": name, "tops": tops, "player": you})
+    return sorted(out, key=lambda x: -x["tops"])
+
+
+def buffs(refs: list[Play]) -> dict[int, tuple[str, float]]:
+    """The buffs at least half of the references have and press themselves: spell id -> (name, median uptime). The
+    others come from the raid or the gear (a healer's Renew, an Augmentation's Ebon Might): nothing to play better."""
+    pressed = {n for p in refs for _, n in p.presses}
+    seen: dict[int, list[tuple[str, float]]] = defaultdict(list)
+    for p in refs:
+        for i, x in p.buffs.items():
+            seen[i].append(x)
+    return {i: (v[0][0], st.median(u for _, u in v)) for i, v in seen.items()
+            if len(v) >= len(refs) / 2 and v[0][0] in pressed}
+
+
+def pulls_of(client, code: str, fights: list[dict], encounter_id: int, actor_id: int, role: str,
+             talents: list[str]) -> list[Play]:
+    def one(f: dict) -> Play | None:
+        p = read(client, code, f["id"], encounter_id, actor_id=actor_id, role=role)
+        if p:
+            p.talents = talents
+        return p if p and p.duration >= 30 else None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [p for p in pool.map(one, fights) if p]
+
+
+def say(p: Point, link: Callable[[int | None, float | None], str]) -> dict:
+    """A point as the page draws it."""
+    d = asdict(p)
+    d["link"] = link(p.pull, p.at) if p.pull else ""
+    d["tested"] = p.gain is not None
+    d["firm"] = p.gain is not None and p.gain > max(p.noise or 0, 0.2)
+    return d
+
+
+def in_order(points: list[Point]) -> list[Point]:
+    """What the sim confirms first, by its gain; then what it could not try, by the gap; then what gains nothing."""
+    def key(p: Point) -> tuple:
+        if p.gain is None:
+            return (1, -p.gap)
+        return (0, -p.gain) if p.gain > max(p.noise or 0, 0.2) else (2, -p.gap)
+    return sorted(points, key=key)
+
+
+def compare(mine: list[Play], refs: list[Play], rotation: set[str], cooldowns: dict[int, tuple[float, int]],
+            role: str = "dps") -> tuple[list[Point], list[str]]:
     """The points, the widest gap first, and the cooldowns you place like the references. One cause, one point: a
     spender already said at N points is not said again as a spell pressed too little. The defensives SimC's lists press
     (Anti-Magic Shell for its runic power, Mirror Image) are the fight's business, left out."""
@@ -657,7 +973,18 @@ def compare(mine: list[Play], refs: list[Play], rotation: set[str], cooldowns: d
     said = {p.name for p in points}
     placed, alike = placement(mine, refs, cooldowns, long)
     points += [p for p in spells(mine, refs, rotation - {norm(n) for n in long}) if p.name not in said]
-    points += never_pressed(mine, refs, long) + placed + uptimes(mine, refs)
+    points += never_pressed(mine, refs, long, rotation) + placed + uptimes(mine, refs)
+    points += tanking(mine, refs) if role == "tank" else healing(mine, refs, long) if role == "healer" else []
     pressed = {p.name for p in points if p.kind == "press"}
     points = [p for p in points if not (p.kind == "dot" and p.name in pressed)] + activity(mine, refs)
     return sorted(points, key=lambda p: -p.gap), alike
+
+
+def live(mine: list[Play], refs: References, rotation: set[str], cooldowns: dict[int, tuple[float, int]]) -> dict:
+    """During the raid: the points of the last pulls that the last one still shows, and whether it got better."""
+    last = mine[-LIVE_PULLS:]
+    points = [p for p in compare(last, refs.plays, rotation, cooldowns)[0] if p.pulls * 2 >= p.of][:LIVE_SHOWN]
+    out = {"who": refs.label(), "pulls": len(last), "points": [say(p, lambda _pull, _at: "") for p in points]}
+    if len(last) > 1:
+        out["progress"] = progress(points, last[:-1], last[-1:])
+    return out

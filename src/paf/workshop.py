@@ -68,9 +68,9 @@ TOOLS: tuple[Tool, ...] = (
          "From the log you give: its worst and best pulls without a death (else its best wipe and the kill), with "
          "both pulls' boss health, deaths, damage per target, and your damage, casts and buffs in each.",
          needs_prep=False),
-    Tool("rotation", "Your rotation, spell by spell", "Single target, cleave, AoE: your casts against the best rotation.", "ability_rogue_rollthebones", "cds", "1-2",
-         ("boss", "difficulty", "raid"), "The points to work on, your share of each spell next to the rotation's, "
-         "your DoTs and your cooldowns.", needs_prep=False),
+    Tool("rotation", "Your rotation, spell by spell", "Your whole night next to the best players of your spec.", "ability_rogue_rollthebones", "cds", "2-4",
+         ("boss", "difficulty", "raid", "live"), "At most five points to work on, what each brings in the sim, then "
+         "your spells, DoTs and cooldowns next to theirs.", needs_prep=False),
     Tool("mechanics", "The boss's mechanics", "Every ability from the Encounter Journal, by role.",
          "inv_misc_book_09", "boss", "1", ("boss", "difficulty"),
          "The boss's abilities by role, and who handles what in the top kills.", needs_prep=False),
@@ -78,7 +78,7 @@ TOOLS: tuple[Tool, ...] = (
          "Each assignable mechanic with its timings and the damage it costs.", needs_prep=False),  # reads the kills
 )
 BY_CMD = {t.cmd: t for t in TOOLS}
-CURATED_FIELDS = {"boss", "difficulty", "objective", "raid", "fight", "targets", "length", "simc", "depth"}  # set by the curated form, not under "options"
+CURATED_FIELDS = {"boss", "difficulty", "objective", "raid", "fight", "targets", "length", "simc", "depth", "live"}  # set by the curated form, not under "options"
 
 
 def _icon(name: str, cls: str = "") -> str:
@@ -232,6 +232,9 @@ def _field(kind: str, encounters: list) -> str:
     if kind == "simc":
         return ("<label class='ws-f'><span>Another character <em>optional</em></span><textarea name='simc' rows='2' "
                 "placeholder='Paste a /simc export here to sim it instead of your character'></textarea></label>")
+    if kind == "live":
+        return _segs("live", "When", [("", "After the raid", ""),
+                                      ("1", "Live, during the raid", "after each pull, two points at most")], "")
     if kind == "raid":
         g = settings.get("guild")
         hint = f"Empty: the latest public log of {g}, or paste a report link" if g else \
@@ -299,6 +302,8 @@ def args(cmd: str, form: dict[str, list[str]]) -> list[str] | None:
         out += ["--length", one("length")]
     if one("depth") == "thorough" and cmd == "gear":
         out.append("--thorough")
+    if one("live") and "live" in t.fields:
+        out.append("--live")
     if one("simc"):  # a pasted export: saved apart, never over your character's profile
         from paf.config import data_dir
 

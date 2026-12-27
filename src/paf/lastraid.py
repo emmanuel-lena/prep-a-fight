@@ -161,7 +161,7 @@ def bosses_of(fights: list[dict], encs) -> list[dict]:
 def _tools(b: dict, code: str, player: str) -> list[tuple[str, list[str]]]:
     base = [str(b["boss"]), "--difficulty", b["difficulty"], "--raid", URL.format(code)]
     if b["kill"]:
-        return [("rotation", ["rotation", *base, "--player", player])]
+        return [("rotation", ["rotation", *base, "--player", player, "--best-pull"])]
     return [("wipe", ["wipe", *base]), ("diff", ["diff", *base, "--player", player])]
 
 
