@@ -2450,9 +2450,10 @@ def serve(port: int = 8765, open_browser: bool = True) -> None:
     from paf import wcl
 
     wcl.INTERACTIVE["on"] = True  # pages never wait for Warcraft Logs' quota (paf.wcl)
-    from paf.simc_install import ensure_simc
+    from paf.simc_install import ensure_simc, update_in_background
 
     ensure_simc()  # a new computer: SimulationCraft downloads while the player sets up (as in paf.desktop)
+    update_in_background(lambda: not busy())
     server = Server(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
     print(f"prep-a-fight is running on {url} (Ctrl+C to stop)")

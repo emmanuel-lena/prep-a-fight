@@ -11,6 +11,7 @@ the weekly release (Tuesday) publishes that section as its patch notes (`python 
 - The next night on the same boss shows what changed since the last one.
 - "Live, during the raid": after each pull, two points at most for the next one.
 - Tanks also see the big hits they take without a defensive, and healers their cooldowns against the raid's big damage and the mana they have left. Healing done is never held against you.
+- SimulationCraft now updates by itself: after each game patch, else once a week. Until now it stayed as it was on the day you installed the app, so your class was simmed as it was back then. It never changes in the middle of a prep.
 - A new install works again: when the game data site lacks a table for the latest game patch, the previous patch's is used (most tools stopped with "HTTP Error 400").
 - An item too new for SimulationCraft no longer stops the rotation tool: it is simmed without it, and says so.
 

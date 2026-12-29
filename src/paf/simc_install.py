@@ -13,6 +13,7 @@ import re
 import shutil
 import sys
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,8 +116,9 @@ def bundled_profile(pattern: str = "*_Shaman_Elemental.simc", simc: str | None =
     return hits[0] if hits else None
 
 
-def install_nightly(force: bool = False) -> Path:
-    """Download the latest Windows nightly into <data_dir>/simc/<version>/ and return simc.exe."""
+def install_nightly(force: bool = False, ready: Callable[[], bool] | None = None) -> Path:
+    """Download the latest Windows nightly into <data_dir>/simc/<version>/ and return simc.exe. ready: the new version
+    takes the place of the old one only once this is true (no sim running)."""
     if sys.platform != "win32":
         raise RuntimeError(
             "Automatic install is Windows-only for now. On Linux/macOS use the official Docker image "
@@ -133,7 +135,7 @@ def install_nightly(force: bool = False) -> Path:
     lock = _lock_file()
     lock.write_text(str(os.getpid()), encoding="utf-8")
     try:
-        return _install(build, target, force)
+        return _install(build, target, force, ready)
     finally:
         lock.unlink(missing_ok=True)
 
@@ -176,7 +178,7 @@ def wait_for_simc(timeout: float = 1800.0) -> Path:
     return install_nightly()
 
 
-def _install(build: NightlyBuild, target: Path, force: bool) -> Path:
+def _install(build: NightlyBuild, target: Path, force: bool, ready: Callable[[], bool] | None = None) -> Path:
     import py7zr  # local import: only needed here
 
     # extracted aside, renamed when complete: find_simc() never picks a half-extracted simc
@@ -204,6 +206,10 @@ def _install(build: NightlyBuild, target: Path, force: bool) -> Path:
     finally:
         done.set()
     archive.unlink()
+    while ready is not None and not ready():  # a prep keeps one simc from its first sim to its last
+        time.sleep(READY_EVERY)
+        _beat()
+        partial.touch()  # remove_old_simc() takes an untouched folder for a dead download
     if force:
         shutil.rmtree(target, ignore_errors=True)
     if target.is_dir() and not any(target.iterdir()):
@@ -263,6 +269,70 @@ def ensure_simc() -> str:
     _BACKGROUND["thread"] = threading.Thread(target=run, daemon=True)
     _BACKGROUND["thread"].start()
     return "downloading"
+
+
+UPDATE_AFTER = 7 * 86400.0  # seconds: the same game version is rebuilt daily, 116 MB each: once a week is enough
+UPDATE_EVERY = 6 * 3600.0
+READY_EVERY = 30.0
+
+
+def installed_nightly() -> tuple[str, float] | None:
+    """(version, seconds since its install) of the simc in use, when this app installed it; None for the player's own
+    (PAF_SIMC, PATH), which is theirs to update."""
+    import time
+
+    exe, root = find_simc(), simc_root()
+    if exe is None or root not in exe.parents:
+        return None
+    folder = next(d for d in exe.parents if d.parent == root)
+    return folder.name, time.time() - folder.stat().st_mtime
+
+
+def newer_build(version: str, age: float, builds: list[NightlyBuild], arch: str) -> NightlyBuild | None:
+    """The nightly to replace an installed one: at once when it is for another game version (1210 -> 1217: every class
+    changed), else when the installed one is a week old (fixes to the classes)."""
+    latest = latest_build(builds, arch)
+    if latest.version == version:
+        return None
+    return latest if latest.version.split(".")[0] != version.split(".")[0] or age >= UPDATE_AFTER else None
+
+
+def update_simc(ready: Callable[[], bool] | None = None) -> bool:
+    """Install a newer SimulationCraft when there is one worth it; True when it did. Installed once and never updated,
+    it simmed the classes as they were on the day of the install."""
+    import time
+
+    mine = installed_nightly()
+    if mine is None or sys.platform != "win32":
+        return False
+    lock = _lock_file()
+    if lock.is_file() and time.time() - lock.stat().st_mtime < LOCK_STALE:  # another copy of the app is on it
+        return False
+    builds = parse_nightly_index(_get(NIGHTLY_INDEX).decode("utf-8", "replace"))
+    if newer_build(*mine, builds, windows_arch()) is None:
+        return False
+    install_nightly(ready=ready)
+    return True
+
+
+def update_in_background(ready: Callable[[], bool]) -> None:
+    """While the app is open: update_simc() at the start, then every UPDATE_EVERY seconds, without a word (offline or
+    the site down: the installed one goes on)."""
+    import threading
+    import time
+
+    from paf import settings
+
+    def run() -> None:
+        while True:
+            if settings.get("check_updates") == "on":
+                try:
+                    update_simc(ready)
+                except Exception as exc:  # noqa: BLE001 - tried again later
+                    print(f"SimulationCraft update: {exc}", flush=True)
+            time.sleep(UPDATE_EVERY)
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def simc_status() -> str:

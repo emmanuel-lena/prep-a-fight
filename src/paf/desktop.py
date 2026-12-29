@@ -194,9 +194,10 @@ def main() -> int:
     from paf import wcl, web
 
     wcl.INTERACTIVE["on"] = True  # the window never waits for Warcraft Logs' quota: the work does, in its processes
-    from paf.simc_install import ensure_simc
+    from paf.simc_install import ensure_simc, update_in_background
 
     ensure_simc()  # first launch of an installed copy: SimulationCraft downloads while the player sets up
+    update_in_background(lambda: not web.busy())
     from paf.update import check_in_background
 
     check_in_background()
